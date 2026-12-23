@@ -49,6 +49,7 @@ from vllm.distributed.device_communicators.shm_broadcast import (
 from vllm.distributed.parallel_state import GroupCoordinator, in_the_same_node_as
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.model_executor.engram_store import create_engram_storage
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -1021,6 +1022,94 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
     return tensor
 
 
+def owned_engram_row_ids(
+    indices: torch.Tensor,
+    *,
+    head_start: int,
+    local_heads: int,
+    total_heads: int,
+    vocab_start: int,
+    vocab_end: int,
+) -> torch.Tensor:
+    """Map global hash ids onto this rank's rows. Missing heads stay `-1`."""
+    if indices.ndim != 2:
+        raise ValueError("Engram hash ids must have shape [tokens, heads]")
+    stop = min(head_start + local_heads, total_heads, indices.shape[1])
+    selected = indices[:, head_start:stop]
+    if selected.shape[1] < local_heads:
+        pad = selected.new_full(
+            (selected.shape[0], local_heads - selected.shape[1]), -1
+        )
+        selected = torch.cat((selected, pad), dim=1)
+    owned = (selected >= vocab_start) & (selected < vocab_end)
+    return torch.where(owned, selected - vocab_start, torch.full_like(selected, -1))
+
+
+def _ue8m0_scales(scale_bytes: torch.Tensor, block_size: int) -> torch.Tensor:
+    scales = (scale_bytes.contiguous().to(torch.int32) << 23).view(torch.float32)
+    return torch.repeat_interleave(scales, block_size, dim=-1)
+
+
+def dequantize_packed_engram(
+    packed: torch.Tensor,
+    dim: int,
+    block_size: int,
+    out: torch.Tensor,
+    *,
+    packed_fp4: bool = False,
+) -> None:
+    """Decode packed FP8 or MXFP4 rows and ue8m0 block scales into `out`."""
+    if dim % block_size:
+        raise ValueError("Engram head dim must be divisible by the scale block")
+    row_bytes = dim // 2 if packed_fp4 else dim
+    scale_bytes = packed[..., row_bytes:].contiguous()
+    scales = _ue8m0_scales(scale_bytes, block_size)
+    if packed_fp4:
+        raw = packed[..., :row_bytes].contiguous()
+        low = raw & 0xF
+        high = raw >> 4
+        nibbles = torch.stack((low, high), dim=-1).reshape(*raw.shape[:-1], dim)
+        exponent = (nibbles & 0x7) >> 1
+        mantissa = (nibbles & 0x1).to(torch.float32)
+        power = ((exponent.to(torch.int32) - 2 + 127) << 23).view(torch.float32)
+        magnitude = torch.where(exponent == 0, mantissa * 0.5, (2.0 + mantissa) * power)
+        values = torch.where((nibbles & 0x8) != 0, -magnitude, magnitude)
+    else:
+        values = (
+            packed[..., :dim].contiguous().view(torch.float8_e4m3fn).to(torch.float32)
+        )
+    out.copy_((values * scales).to(dtype=out.dtype))
+
+
+def lookup_mooncake_engram_rows(
+    storage,
+    ids: torch.Tensor,
+    *,
+    dim: int,
+    block_size: int,
+    row_bytes: int,
+    packed_fp4: bool,
+    out: torch.Tensor,
+    stream: int | None = None,
+) -> None:
+    """Gather packed Mooncake rows and write BF16 values or packed FP8 bytes."""
+    packed_width = row_bytes + dim // block_size
+    flat_ids = ids.reshape(-1, 1).contiguous()
+    if flat_ids.numel() == 0:
+        return
+    packed = torch.zeros(
+        (flat_ids.shape[0], 1, packed_width),
+        dtype=torch.uint8,
+        device=ids.device,
+    )
+    storage.lookup(flat_ids, packed, stream=stream)
+    packed = packed.view(*ids.shape, packed_width)
+    if out.dtype == torch.uint8:
+        out.copy_(packed)
+        return
+    dequantize_packed_engram(packed, dim, block_size, out, packed_fp4=packed_fp4)
+
+
 class ParallelEngramEmbedding(nn.Module):
     """Hash heads with FP8 or packed MXFP4 rows and per-block E8M0 scales.
 
@@ -1048,6 +1137,7 @@ class ParallelEngramEmbedding(nn.Module):
         dp_shared_memory: bool = False,
         use_thp: bool = False,
         packed_fp4: bool = False,
+        use_mooncake: bool = False,
     ) -> None:
         super().__init__()
         assert head_sizes and all(size > 0 for size in head_sizes)
@@ -1058,6 +1148,25 @@ class ParallelEngramEmbedding(nn.Module):
         self.cpu_offload = cpu_offload
         self.dp_shared_memory = dp_shared_memory
         self.use_thp = use_thp
+        self.uses_mooncake = use_mooncake
+        self._mooncake_storage = None
+        self._mooncake_published = False
+        if use_mooncake:
+            if not cpu_offload or dp_shared_memory or use_thp:
+                raise ValueError(
+                    "Mooncake Engram storage requires cpu_offload and cannot "
+                    "be combined with dp_shared_memory or use_thp"
+                )
+            engram_config = get_current_vllm_config().engram_config
+            if engram_config is None or engram_config.storage_backend != "mooncake":
+                raise RuntimeError(
+                    "Mooncake Engram tables require "
+                    "EngramConfig.storage_backend='mooncake'"
+                )
+            self._mooncake_storage = create_engram_storage(
+                engram_config.mooncake_local_dir,
+                engram_config.mooncake_namespace,
+            )
         self.dp_size = get_engram_dp_size()
         if dp_shared_memory:
             if not cpu_offload:
@@ -1095,7 +1204,7 @@ class ParallelEngramEmbedding(nn.Module):
                 peer = current_platform.is_fully_connected(physical_ids)
             if peer:
                 self._peer_group, self.dp_size = group, 1
-        if cpu_offload and not is_uva_available():
+        if cpu_offload and not use_mooncake and not is_uva_available():
             raise RuntimeError("Engram CPU offload requires UVA support")
         self._views: tuple[torch.Tensor, torch.Tensor] | None = None
         self._view_src: tuple[int, int] | None = None
@@ -1144,23 +1253,34 @@ class ParallelEngramEmbedding(nn.Module):
             set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
             # The ue8m0 encoding of scale 1.0 is exponent byte 127.
             set_weight_attrs(self.weight_scale_inv, {"dummy_weight_value": 127})
-            logger.info(
-                "Engram table offloaded to pinned host memory: %d rows x %d, "
-                "%.2f GiB %s",
-                self.part_num_embeddings,
-                dim,
-                self.part_num_embeddings
-                * (self.row_bytes + dim // block_size)
-                / 1024**3,
-                "per rank"
-                if self._shared_memory is None
-                else "shared across DP replicas via "
-                + (
-                    ("HIP VMM" if current_platform.is_rocm() else "cuMem")
-                    if self._shared_memory.huge_pages
-                    else "/dev/shm"
-                ),
-            )
+            if use_mooncake:
+                logger.info(
+                    "Engram table will be published to Mooncake: %d rows x %d, "
+                    "%.2f GiB",
+                    self.part_num_embeddings,
+                    dim,
+                    self.part_num_embeddings
+                    * (self.row_bytes + dim // block_size)
+                    / 1024**3,
+                )
+            else:
+                logger.info(
+                    "Engram table offloaded to pinned host memory: %d rows x %d, "
+                    "%.2f GiB %s",
+                    self.part_num_embeddings,
+                    dim,
+                    self.part_num_embeddings
+                    * (self.row_bytes + dim // block_size)
+                    / 1024**3,
+                    "per rank"
+                    if self._shared_memory is None
+                    else "shared across DP replicas via "
+                    + (
+                        ("HIP VMM" if current_platform.is_rocm() else "cuMem")
+                        if self._shared_memory.huge_pages
+                        else "/dev/shm"
+                    ),
+                )
 
     def _get_shard_info(self) -> tuple[int, int]:
         if self.dp_size == 1:
@@ -1178,6 +1298,21 @@ class ParallelEngramEmbedding(nn.Module):
                     self.part_num_embeddings, self.row_bytes, dtype=weight_dtype
                 ),
                 torch.empty(self.part_num_embeddings, scale_dim, dtype=torch.uint8),
+            )
+        if self.uses_mooncake:
+            return (
+                torch.empty(
+                    self.part_num_embeddings,
+                    self.row_bytes,
+                    dtype=weight_dtype,
+                    device="cpu",
+                ),
+                torch.empty(
+                    self.part_num_embeddings,
+                    scale_dim,
+                    dtype=torch.uint8,
+                    device="cpu",
+                ),
             )
         if self.peer_rows:
             peers = self._peer_group
@@ -1244,9 +1379,36 @@ class ParallelEngramEmbedding(nn.Module):
             ),
         )
 
+    def publish_mooncake(self) -> None:
+        """Copy packed rows and ue8m0 scales into the shared store."""
+        if not self.uses_mooncake or self._mooncake_published:
+            return
+        if is_weights_pre_processed():
+            raise RuntimeError(
+                "Mooncake Engram tables cannot reload pre-processed weights; "
+                "use disk loading"
+            )
+        if self._mooncake_storage is None:
+            raise RuntimeError("Mooncake Engram storage was not configured")
+        if self.weight.numel() == 0:
+            raise RuntimeError("Cannot publish an empty Engram table")
+        weight = self.weight.detach().to(device="cpu").contiguous().view(torch.uint8)
+        scales = self.weight_scale_inv.detach().to(device="cpu").contiguous()
+        if weight.shape[0] != scales.shape[0]:
+            raise RuntimeError("Engram weight and scale row counts differ")
+        self._mooncake_storage.initialize(torch.cat((weight, scales), dim=1))
+        self._mooncake_published = True
+        self.weight.data = self.weight.new_empty((0, self.row_bytes))
+        self.weight_scale_inv.data = self.weight_scale_inv.new_empty(
+            (0, self.dim // self.block_size)
+        )
+
     def process_weights_after_loading(self) -> None:
-        """Peers read this table's rows directly, so serve only once every GPU
-        of the group has finished loading its own."""
+        """Publish a Mooncake table, or finish a peer table after every GPU
+        of the group has loaded its own rows."""
+        if self.uses_mooncake:
+            self.publish_mooncake()
+            return
         if not self.peer_rows:
             return
         if self._symm_handle is None:
@@ -1306,6 +1468,31 @@ class ParallelEngramEmbedding(nn.Module):
             raise ValueError("MXFP4 Engram tables do not support packed FP8 output")
         rows = indices.shape[0] * self.part_n_hash_cols
         if not rows:
+            return
+        if self.uses_mooncake:
+            self.publish_mooncake()
+            local_ids = owned_engram_row_ids(
+                indices,
+                head_start=self.head_start,
+                local_heads=self.part_n_hash_cols,
+                total_heads=self.n_hash_cols,
+                vocab_start=self.vocab_start_idx,
+                vocab_end=self.vocab_end_idx,
+            )
+            stream = None
+            if indices.is_cuda:
+                stream = torch.cuda.current_stream(indices.device).cuda_stream
+            assert self._mooncake_storage is not None
+            lookup_mooncake_engram_rows(
+                self._mooncake_storage,
+                local_ids,
+                dim=self.dim,
+                block_size=self.block_size,
+                row_bytes=self.row_bytes,
+                packed_fp4=self.packed_fp4,
+                out=out,
+                stream=stream,
+            )
             return
         weight, scales = self._storage()
         ids_stride_t, ids_stride_h = indices.stride()
@@ -1816,6 +2003,7 @@ class Engram(nn.Module):
             dp_shared_memory=bool(engram_config.dp_shared_memory),
             use_thp=engram_config.use_thp,
             packed_fp4=layout.packed_fp4,
+            use_mooncake=engram_config.storage_backend == "mooncake",
         )
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:

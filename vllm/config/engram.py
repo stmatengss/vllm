@@ -121,8 +121,45 @@ class EngramConfig:
     with `peer_group_size`: the same path for every engine, reachable by all of
     them and fresh per launch (e.g. under a per-job directory)."""
 
+    storage_backend: Literal["native", "mooncake"] = "native"
+    """Where CPU-offloaded Engram rows live. `native` keeps the pinned, shared
+    or peer-group tables. `mooncake` publishes each table into a local Mooncake
+    EngramStore so processes that load the same bytes share one snapshot."""
+
+    mooncake_local_dir: str = "/dev/shm/vllm-engram"
+    """Directory for local Mooncake Engram snapshots. Co-located processes
+    must see the same directory. Ignored when `storage_backend` is native."""
+
+    mooncake_namespace: str = "vllm-v1"
+    """Prefix of the content-addressed Mooncake namespace. A hash of the
+    published bytes is appended, so a new checkpoint does not reuse old rows."""
+
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
+        if self.storage_backend == "mooncake":
+            if not self.cpu_offload:
+                raise ValueError("storage_backend='mooncake' requires cpu_offload=True")
+            if self.dp_shared_memory:
+                raise ValueError(
+                    "storage_backend='mooncake' cannot be combined with "
+                    "dp_shared_memory"
+                )
+            if self.use_thp:
+                raise ValueError(
+                    "storage_backend='mooncake' cannot be combined with use_thp"
+                )
+            if self.disk_offload:
+                raise ValueError(
+                    "storage_backend='mooncake' cannot be combined with disk_offload"
+                )
+            if self.peer_group_size:
+                raise ValueError(
+                    "storage_backend='mooncake' cannot be combined with peer_group_size"
+                )
+            if not self.mooncake_local_dir:
+                raise ValueError("mooncake_local_dir must be a nonempty string")
+            if not self.mooncake_namespace:
+                raise ValueError("mooncake_namespace must be a nonempty string")
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
         if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
@@ -195,6 +232,16 @@ class EngramConfig:
                     "Qwen4Exp Engram pool is incompatible with disk_offload "
                     "and embedding_across_dp"
                 )
+        if self.storage_backend == "mooncake":
+            from vllm.platforms import current_platform
+
+            if model_config.architecture in _FLASH_ENGRAM_ARCHITECTURES:
+                raise ValueError("Flash Engram does not support storage_backend")
+            if not current_platform.is_cuda():
+                raise ValueError(
+                    "Mooncake Engram storage requires NVIDIA CUDA "
+                    "(mooncake.engram.EngramStore)."
+                )
 
     def resolve_dp_shared_memory(
         self,
@@ -204,7 +251,8 @@ class EngramConfig:
         """Share host tables by default wherever the model supports them."""
         if self.dp_shared_memory is None:
             self.dp_shared_memory = (
-                self.cpu_offload
+                self.storage_backend == "native"
+                and self.cpu_offload
                 and not self.use_thp
                 and not self.peer_group_size
                 and parallel_config.data_parallel_size > 1
@@ -266,5 +314,11 @@ class EngramConfig:
         # The store only matters at startup; a per-launch path must not
         # invalidate the compile cache.
         return get_compile_factors(
-            self, {"peer_group_store", "peer_group_rdma_inflight"}
+            self,
+            {
+                "peer_group_store",
+                "peer_group_rdma_inflight",
+                "mooncake_local_dir",
+                "mooncake_namespace",
+            },
         )

@@ -270,6 +270,39 @@ inside `unshare -Urm` without root.
 Both require TP=1 and PP=1. Weights cannot be reloaded, and restarting one
 engine means restarting the group.
 
+## Mooncake store
+
+`storage_backend: "mooncake"` publishes each loaded table into a local
+[Mooncake EngramStore](https://github.com/kvcache-ai/Mooncake/blob/main/python/mooncake/engram.py)
+snapshot. The namespace includes a hash of the row bytes, so another process
+that loads the same shard attaches to the existing file instead of keeping a
+second copy. After publication, vLLM drops the staging tensor. The store keeps
+the only copy and serves lookups on the caller's CUDA stream, including the
+existing side-stream prefetch.
+
+This needs a CUDA build of Mooncake that provides `mooncake.engram.EngramStore`.
+Remote Mooncake lookup is not implemented. The backend replaces
+`dp_shared_memory`, `use_thp`, `disk_offload` and `peer_group_size`:
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+  --data-parallel-size 2 \
+  --engram-config '{
+    "storage_backend": "mooncake",
+    "mooncake_local_dir": "/dev/shm/vllm-engram"
+  }'
+```
+
+Qwen4Exp PLE tables use the same backend, including FP8 and NVFP4 rows.
+Hashes, scales, projections and collectives stay in the model. DeepSeek packs
+each value row with its ue8m0 block scales. Qwen stores the embedding row, and
+an NVFP4 row also stores its block scales; the global scale stays on the
+module. Snapshots under `mooncake_local_dir` survive process exit and are
+reused when the bytes still match. Remove that directory to drop old
+checkpoints. Publication briefly holds both the staging tensor and the
+snapshot. Pre-processed weight caches and online weight updates are
+unsupported; restart to change tables.
+
 ## Limitations
 
 - CUDA-alike platforms, and XPU for the Qwen4Exp and Qwen4 MoE architectures.
@@ -277,5 +310,10 @@ engine means restarting the group.
   `--enable-dbo` and set `--ubatch-size 0`.
 - `dp_shared_memory` requires `cpu_offload`, `data_parallel_size > 1`, and is
   unsupported with elastic expert parallelism.
+- `storage_backend: "mooncake"` requires NVIDIA CUDA, `cpu_offload`, and a
+  Mooncake build with `mooncake.engram.EngramStore`. It cannot be combined
+  with `dp_shared_memory`, `use_thp`, `disk_offload` or `peer_group_size`.
+  Lookup reads the local snapshot; it does not fetch rows from a remote
+  Mooncake master. Flash Engram does not support this backend.
 - MXFP4 tables use BF16 row exchange when DP-sharded; the batched FP8
   exchange optimization is disabled for these tables.

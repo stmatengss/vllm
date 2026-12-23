@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
@@ -28,6 +29,7 @@ from vllm.distributed import (
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.forward_context import DPMetadata, get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.engram_store import create_engram_storage
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -324,6 +326,9 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
             )
         if isinstance(layer, Qwen4ExpPLEEmbedding):
             layer.bind_file_shards()
+        publish = getattr(layer, "publish_mooncake", None)
+        if publish is not None:
+            publish()
 
     @abstractmethod
     def dequantize(
@@ -1007,3 +1012,252 @@ class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         # Read order may differ across ranks. Equal load counts ensure all shared
         # tables are ready after the last weight-loader call returns.
         torch.distributed.barrier(group=self._shared_group.cpu_group)
+
+
+class Qwen4ExpPLEMooncakeEmbedding(Qwen4ExpPLEEmbedding):
+    """PLE rows published to a shared local Mooncake EngramStore."""
+
+    supports_prefetch: ClassVar[bool] = True
+
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        *,
+        params_dtype: torch.dtype,
+        padding_size: int,
+        prefix: str,
+        embedding_method: Qwen4ExpPLEEmbeddingMethod,
+        num_ngram_heads: int = 1,
+        max_total_tokens: int = 0,
+        data_parallel_rank: int = 0,
+        reduce_results: bool = True,
+    ) -> None:
+        super().__init__(
+            num_embeddings,
+            embedding_dim,
+            params_dtype=params_dtype,
+            padding_size=padding_size,
+            prefix=prefix,
+            embedding_method=embedding_method,
+            num_ngram_heads=num_ngram_heads,
+            max_total_tokens=max_total_tokens,
+            data_parallel_rank=data_parallel_rank,
+            reduce_results=reduce_results,
+        )
+        engram_config = get_current_vllm_config().engram_config
+        if engram_config is None or engram_config.storage_backend != "mooncake":
+            raise RuntimeError(
+                "Mooncake PLE tables require EngramConfig.storage_backend='mooncake'"
+            )
+        self._storage = create_engram_storage(
+            engram_config.mooncake_local_dir,
+            engram_config.mooncake_namespace,
+        )
+        self._published = False
+        self._nvfp4 = isinstance(embedding_method, Qwen4ExpPLENvFp4EmbeddingMethod)
+        self._prefetch_stream: torch.cuda.Stream | None = None
+        self._prefetch_buffer: torch.Tensor | None = None
+        self._prefetch_alloc_lock = threading.Lock()
+        self._prefetch_rows = max_total_tokens * self.etp_data_parallel_size
+        self._num_ngram_heads = num_ngram_heads
+        self._output_dim = num_ngram_heads * self.embedding_dim
+
+    def allocate_embedding_weight(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Stage the checkpoint in ordinary CPU memory before publication."""
+        if torch.get_default_device().type == "meta":
+            return torch.empty(
+                num_embeddings, embedding_dim, dtype=dtype, device="meta"
+            )
+        return torch.empty(num_embeddings, embedding_dim, dtype=dtype, device="cpu")
+
+    def publish_mooncake(self) -> None:
+        """Copy loaded rows into Mooncake and drop the staging tensors."""
+        if self._published:
+            return
+        if is_weights_pre_processed():
+            raise RuntimeError(
+                "Mooncake PLE tables cannot reload pre-processed weights; "
+                "use disk loading"
+            )
+        if self.weight.numel() == 0:
+            raise RuntimeError("Cannot publish an empty PLE table")
+        weight = self.weight.detach().to(device="cpu").contiguous().view(torch.uint8)
+        rows = weight.view(self.weight.shape[0], -1)
+        if self._nvfp4:
+            scales = (
+                self.weight_scale.detach()
+                .to(device="cpu")
+                .contiguous()
+                .view(torch.uint8)
+            )
+            rows = torch.cat((rows, scales.view(scales.shape[0], -1)), dim=1)
+        self._storage.initialize(rows)
+        self._published = True
+        self.weight.data = self.weight.new_empty((0, self.weight.shape[1]))
+        if self._nvfp4:
+            self.weight_scale.data = self.weight_scale.new_empty(
+                (0, self.weight_scale.shape[1])
+            )
+
+    def _mask_row_ids(self, ids: torch.Tensor) -> torch.Tensor:
+        start = self.shard_indices.org_vocab_start_index
+        end = self.shard_indices.org_vocab_end_index
+        owned = (ids >= start) & (ids < end)
+        return torch.where(owned, ids - start, torch.full_like(ids, -1))
+
+    def _lookup(
+        self,
+        input_ids: torch.Tensor,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Gather local rows from the shared store, in the lookup dtype."""
+        self.publish_mooncake()
+        expected_shape = (*input_ids.shape, self.embedding_dim)
+        lookup_dtype = self.embedding_method.lookup_dtype(self)
+        if output is None:
+            output = torch.empty(
+                expected_shape,
+                dtype=lookup_dtype,
+                device=input_ids.device,
+            )
+        elif (
+            tuple(output.shape) != expected_shape
+            or output.dtype != lookup_dtype
+            or output.device != input_ids.device
+        ):
+            raise ValueError(
+                "PLE prefetch output must match the input shape, lookup dtype, "
+                "and input device"
+            )
+        flat_ids = self._mask_row_ids(input_ids.reshape(-1))
+        row_bytes = self._storage_row_bytes()
+        byte_out = torch.zeros(
+            (flat_ids.shape[0], 1, row_bytes),
+            dtype=torch.uint8,
+            device=input_ids.device,
+        )
+        if flat_ids.numel():
+            stream = None
+            if flat_ids.is_cuda:
+                stream = torch.cuda.current_stream(flat_ids.device).cuda_stream
+            self._storage.lookup(flat_ids.reshape(-1, 1), byte_out, stream=stream)
+        if self._nvfp4:
+            packed_width = self.embedding_dim // 2
+            packed = byte_out.view(-1, row_bytes)
+            decoded = dequantize_to_dtype(
+                packed[:, :packed_width],
+                packed[:, packed_width:].view(torch.float8_e4m3fn),
+                self.weight_scale_2.to(device=packed.device),
+                lookup_dtype,
+                swizzle=False,
+            )
+            output.view(-1, self.embedding_dim).copy_(decoded)
+        else:
+            values = byte_out.view(lookup_dtype).view(-1, self.embedding_dim)
+            output.view(-1, self.embedding_dim).copy_(values)
+        return output
+
+    def _storage_row_bytes(self) -> int:
+        if self._nvfp4:
+            return self.embedding_dim // 2 + self.embedding_dim // 16
+        return self.embedding_dim * self.weight.element_size()
+
+    def sync_lookup(self, ngram_ids: torch.Tensor) -> torch.Tensor:
+        """Synchronous lookup for platforms without prefetch wiring."""
+        slot_size, slot_offset = self._get_dp_gather_slot(ngram_ids.shape[0])
+        gathered_ids = self._gather_dp_ids(ngram_ids, slot_size)
+        embeddings = self._lookup(gathered_ids)
+        if self.reduce_results:
+            embeddings = self._reduce_etp_embeddings(embeddings)
+        else:
+            assert self.etp_data_parallel_size == 1
+        return self._select_embeddings(
+            embeddings,
+            ngram_ids.shape[0],
+            slot_offset,
+        )
+
+    @eager_break_during_capture
+    def start_prefetch(self, ngram_ids: torch.Tensor) -> None:
+        """Gather ETP IDs and launch the Mooncake lookup on the side stream."""
+        buffer = self._prefetch_buffer
+        if buffer is None:
+            with self._prefetch_alloc_lock:
+                buffer = self._prefetch_buffer
+                if buffer is None:
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            "Mooncake PLE prefetch buffer must be allocated "
+                            "eagerly, before cudagraph capture"
+                        )
+                    device = torch.device(
+                        "cuda", torch.accelerator.current_device_index()
+                    )
+                    self._prefetch_stream = torch.cuda.Stream(device=device)
+                    buffer = torch.empty(
+                        self._prefetch_rows,
+                        self._num_ngram_heads,
+                        self.embedding_dim,
+                        dtype=self.embedding_method.lookup_dtype(self),
+                        device=device,
+                    )
+                    self._prefetch_buffer = buffer
+        prefetch_stream = self._prefetch_stream
+        if prefetch_stream is None:
+            raise RuntimeError("Mooncake PLE prefetch stream was not allocated")
+        slot_size, _ = self._get_dp_gather_slot(ngram_ids.shape[0])
+        gathered_ids = self._gather_dp_ids(ngram_ids, slot_size)
+        if gathered_ids.shape[0] > buffer.shape[0]:
+            raise ValueError(
+                f"Mooncake PLE prefetch buffer holds {buffer.shape[0]} rows, "
+                f"but the batch needs {gathered_ids.shape[0]}"
+            )
+        active_output = buffer[: gathered_ids.shape[0]]
+        prefetch_stream.wait_stream(torch.cuda.current_stream())
+        gathered_ids.record_stream(prefetch_stream)
+        with torch.cuda.stream(prefetch_stream):
+            self._lookup(gathered_ids, output=active_output)
+
+    @eager_break_during_capture
+    def _finalize_prefetch(
+        self,
+        prefetch_output: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        """Join the side stream, optionally reduce ETP shards, and select rows."""
+        prefetch_stream = self._prefetch_stream
+        if prefetch_stream is None:
+            raise RuntimeError("Mooncake PLE finalize requires a prior start_prefetch")
+        torch.cuda.current_stream().wait_stream(prefetch_stream)
+        slot_size, slot_offset = self._get_dp_gather_slot(output.shape[0])
+        embeddings = prefetch_output[: slot_size * self.etp_data_parallel_size]
+        if self.reduce_results:
+            embeddings = self._reduce_etp_embeddings(embeddings)
+        else:
+            assert self.etp_data_parallel_size == 1
+        embeddings = self._select_embeddings(
+            embeddings,
+            output.shape[0],
+            slot_offset,
+        )
+        output.copy_(embeddings.flatten(-2))
+
+    def finalize_prefetch(self, total_tokens: int) -> torch.Tensor:
+        """Finalize the full-token Mooncake lookup with optional ETP reduction."""
+        buffer = self._prefetch_buffer
+        if buffer is None:
+            raise RuntimeError("Mooncake PLE lookup requires a prior start_prefetch")
+        output = buffer.new_empty((total_tokens, self._output_dim))
+        self._finalize_prefetch(buffer, output)
+        return output
+
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError(
+            "Mooncake PLE embedding requires start_prefetch() and finalize_prefetch()."
+        )

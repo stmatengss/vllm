@@ -30,6 +30,7 @@ from ..common.ngram_embedding import (
     Qwen4ExpPLEEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
     Qwen4ExpPLEFp8EmbeddingMethod,
+    Qwen4ExpPLEMooncakeEmbedding,
     Qwen4ExpPLENvFp4EmbeddingMethod,
     Qwen4ExpPLEPinnedHostEmbedding,
     Qwen4ExpPLESharedHostEmbedding,
@@ -435,7 +436,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             params_dtype = torch.get_default_dtype()
         engram_config = get_current_vllm_config().engram_config
         embedding_cls: type[Qwen4ExpPLEEmbedding] = (
-            Qwen4ExpPLEPoolEmbedding
+            Qwen4ExpPLEMooncakeEmbedding
+            if engram_config is not None and engram_config.storage_backend == "mooncake"
+            else Qwen4ExpPLEPoolEmbedding
             if engram_config is not None and engram_config.peer_group_size
             else Qwen4ExpPLEDiskOffloadEmbedding
             if engram_config is not None and engram_config.disk_offload
@@ -460,6 +463,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if embedding_cls in (
             Qwen4ExpPLEDiskOffloadEmbedding,
             Qwen4ExpPLEHostMemoryEmbedding,
+            Qwen4ExpPLEMooncakeEmbedding,
         ):
             embedding_quant_method.supports_pre_processed_weights = False
         # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
